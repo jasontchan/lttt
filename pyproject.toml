@@ -1,0 +1,15 @@
+[project]
+name = "lttt-workspace"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+    "lerobot",
+    "robo_ttt",
+]
+
+[tool.uv.workspace]
+members = ["lerobot", "robo_ttt"]
+
+[tool.uv.sources]
+lerobot = { workspace = true }
+robo-ttt = { workspace = true }
