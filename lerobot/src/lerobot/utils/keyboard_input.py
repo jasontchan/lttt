@@ -396,7 +396,7 @@ def create_key_listener(dispatch: Callable[[str], None], *, controls_help: str =
     return None
 
 
-def init_keyboard_listener():
+def init_keyboard_listener(on_other_key: Callable[[str], None] | None = None):
     """Initialize a non-blocking keyboard listener for interactive recording controls.
 
     Backend selection:
@@ -414,6 +414,11 @@ def init_keyboard_listener():
     equivalents ``n`` (next), ``r`` (re-record) and ``q`` (quit). The letters are the most
     reliable choice over high-latency SSH/VNC links, where arrow-key escape sequences can
     be split, delayed, or intercepted by the terminal.
+
+    Args:
+        on_other_key: Optional callback receiving every key name that is *not* a
+            recording control (e.g. digits). Used by ``lerobot-record`` to read
+            per-episode annotations without fighting the listener for the keyboard.
 
     Returns:
         A tuple ``(listener, events)`` where ``listener`` exposes ``.stop()`` or is
@@ -437,7 +442,9 @@ def init_keyboard_listener():
             apply_recording_control("left", events)
         elif key in ("esc", "q"):
             apply_recording_control("esc", events)
-        # other keys (incl. up/down) are intentionally ignored
+        elif on_other_key is not None:
+            on_other_key(name)
+        # otherwise, other keys (incl. up/down) are intentionally ignored
 
     listener = create_key_listener(on_key, controls_help="Right/Left/Esc, or n=next, r=re-record, q=quit")
     return listener, events

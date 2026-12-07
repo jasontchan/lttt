@@ -67,6 +67,20 @@ lerobot-record \\
   --dataset.encoder_threads=2
 ```
 
+Example recording with a per-episode pick-order annotation (stored in ``meta/episodes``,
+read at training time via ``lerobot.datasets.episode_annotations``; never fed to the policy).
+After each episode, press a digit key 1-6 to label the order the cubes were picked
+(1=RGY 2=RYG 3=GRY 4=GYR 5=YRG 6=YGR):
+```shell
+lerobot-record \\
+    ... robot/teleop/camera args as above ... \\
+    --dataset.repo_id=<my_username>/<my_dataset_name> \\
+    --dataset.single_task="pick up the cubes and place them in the bin" \\
+    --annotate_pick_order=true
+```
+Or fix the order of every episode in advance (it is announced before each episode):
+``--pick_orders="[RGY,RYG,GRY,GYR,YRG,YGR]"`` (one entry per episode, ≥ ``num_episodes``).
+
 Example recording with custom video encoding parameters:
 ```shell
 lerobot-record \\
@@ -90,6 +104,7 @@ lerobot-record \\
 """
 
 import logging
+import threading
 import time
 from dataclasses import asdict, dataclass
 from pprint import pformat
@@ -104,10 +119,18 @@ from lerobot.configs import parser
 from lerobot.configs.dataset import DatasetRecordConfig
 from lerobot.datasets import (
     LeRobotDataset,
+    LeRobotDatasetMetadata,
     VideoEncodingManager,
     aggregate_pipeline_dataset_features,
     create_initial_features,
     safe_stop_image_writer,
+)
+from lerobot.datasets.episode_annotations import (
+    PICK_ORDER_KEY,
+    episode_annotation_keys,
+    normalize_pick_order,
+    pick_order_from_digit,
+    pick_order_menu,
 )
 from lerobot.processor import (
     RobotAction,
@@ -188,8 +211,24 @@ class RecordConfig:
     play_sounds: bool = True
     # Resume recording on an existing dataset.
     resume: bool = False
+    # Ask for the cube pick order (R/G/Y permutation) after each episode and store it as the
+    # `pick_order` column of meta/episodes. Answer with digit keys 1-6 (letters would collide
+    # with the n/r/q recording hotkeys).
+    annotate_pick_order: bool = False
+    # Optional fixed schedule of pick orders, one per *saved* episode (re-recorded episodes reuse
+    # their slot). Implies annotate_pick_order; the order is announced before each episode and
+    # no prompt is shown. Example: --pick_orders="[RGY,RYG,GRY,GYR,YRG,YGR]"
+    pick_orders: list[str] | None = None
 
     def __post_init__(self):
+        if self.pick_orders is not None:
+            self.pick_orders = [normalize_pick_order(o) for o in self.pick_orders]
+            if len(self.pick_orders) < self.dataset.num_episodes:
+                raise ValueError(
+                    f"--pick_orders has {len(self.pick_orders)} entries but --dataset.num_episodes="
+                    f"{self.dataset.num_episodes}; provide one order per episode."
+                )
+            self.annotate_pick_order = True
         if self.teleop is None:
             raise ValueError(
                 "A teleoperator is required for recording. "
@@ -382,6 +421,61 @@ def record_loop(
         timestamp = time.perf_counter() - start_episode_t
 
 
+def _check_resume_annotation_schema(meta: LeRobotDatasetMetadata, annotate_pick_order: bool) -> None:
+    """Every meta/episodes parquet file must share one schema, so annotations can't be toggled on resume."""
+    existing = episode_annotation_keys(meta)
+    if meta.total_episodes == 0:
+        return
+    has_pick_order = PICK_ORDER_KEY in existing
+    if has_pick_order and not annotate_pick_order:
+        raise ValueError(
+            f"Dataset {meta.repo_id!r} was recorded with a '{PICK_ORDER_KEY}' annotation; "
+            "resume with --annotate_pick_order=true (or --pick_orders=...)."
+        )
+    if annotate_pick_order and not has_pick_order:
+        raise ValueError(
+            f"Dataset {meta.repo_id!r} was recorded without a '{PICK_ORDER_KEY}' annotation; "
+            "it can't be added on resume. Record into a new dataset instead."
+        )
+
+
+def _prompt_pick_order(
+    events: dict[str, bool],
+    pending_key: dict[str, str | None],
+    key_ready: threading.Event,
+    has_listener: bool,
+    play_sounds: bool,
+) -> str | None:
+    """Block until the operator labels the episode just recorded.
+
+    Returns the pick order, or ``None`` if the operator pressed re-record (the episode is
+    discarded, so no label is needed). Digits arrive through the keyboard listener so the
+    prompt works with both the pynput and terminal backends.
+    """
+    log_say("Pick order?", play_sounds)
+    print(f"\n>>> Pick order for this episode — press {pick_order_menu()}   (r = discard & re-record)")
+    if not has_listener:
+        while True:
+            try:
+                return normalize_pick_order(input("pick order (e.g. RGY): "))
+            except ValueError as e:
+                print(e)
+
+    pending_key["key"] = None
+    key_ready.clear()
+    while True:
+        if events["rerecord_episode"]:
+            return None
+        if key_ready.wait(timeout=0.1):
+            key_ready.clear()
+            order = pick_order_from_digit(pending_key["key"] or "")
+            if order is not None:
+                print(f">>> pick order = {order}")
+                log_say(" ".join(order), play_sounds)
+                return order
+            print(f">>> unrecognized key; press {pick_order_menu()}")
+
+
 @parser.wrap()
 def record(
     cfg: RecordConfig,
@@ -456,6 +550,7 @@ def record(
                 else 0,
             )
             sanity_check_dataset_robot_compatibility(dataset, robot, cfg.dataset.fps, dataset_features)
+            _check_resume_annotation_schema(dataset.meta, cfg.annotate_pick_order)
         else:
             # Reject eval_ prefix — for policy evaluation use lerobot-rollout
             repo_name = cfg.dataset.repo_id.split("/", 1)[-1]
@@ -489,7 +584,17 @@ def record(
             teleop.connect()
         robot.connect()
 
-        listener, events = init_keyboard_listener()
+        # Digit keys (not recording controls) are forwarded here while the pick-order prompt waits.
+        pending_key: dict[str, str | None] = {"key": None}
+        key_ready = threading.Event()
+
+        def _on_other_key(name: str) -> None:
+            pending_key["key"] = name
+            key_ready.set()
+
+        listener, events = init_keyboard_listener(
+            on_other_key=_on_other_key if cfg.annotate_pick_order else None
+        )
 
         if not cfg.dataset.streaming_encoding:
             logging.info(
@@ -500,7 +605,15 @@ def record(
             recorded_episodes = 0
             while recorded_episodes < cfg.dataset.num_episodes and not events["stop_recording"]:
                 episode_index = dataset.num_episodes
-                log_say(f"Recording episode {episode_index}", cfg.play_sounds)
+                scheduled_order = cfg.pick_orders[recorded_episodes] if cfg.pick_orders else None
+                if scheduled_order is not None:
+                    logging.info(f"Episode {episode_index}: pick order {scheduled_order}")
+                    log_say(
+                        f"Recording episode {episode_index}, order {' '.join(scheduled_order)}",
+                        cfg.play_sounds,
+                    )
+                else:
+                    log_say(f"Recording episode {episode_index}", cfg.play_sounds)
                 record_loop(
                     robot=robot,
                     events=events,
@@ -517,6 +630,14 @@ def record(
                     display_compressed_images=display_compressed_images,
                     timer=timer,
                 )
+
+                # Label the episode while it's fresh, before the reset phase. A re-record request
+                # (now or during reset) discards the episode, so its label is simply dropped.
+                pick_order = scheduled_order
+                if cfg.annotate_pick_order and pick_order is None and not events["rerecord_episode"]:
+                    pick_order = _prompt_pick_order(
+                        events, pending_key, key_ready, listener is not None, cfg.play_sounds
+                    )
 
                 # Execute a few seconds without recording to give time to manually reset the environment
                 # Skip reset for the last episode to be recorded
@@ -549,7 +670,12 @@ def record(
                     timer.restart()
                     continue
 
-                dataset.save_episode()
+                extra_episode_metadata = None
+                if cfg.annotate_pick_order:
+                    if pick_order is None:  # unreachable: unlabeled episodes are always re-recorded
+                        raise RuntimeError("Episode has no pick order; refusing to save it unlabeled.")
+                    extra_episode_metadata = {PICK_ORDER_KEY: pick_order}
+                dataset.save_episode(extra_episode_metadata=extra_episode_metadata)
                 recorded_episodes += 1
                 # Close the window on the episode just saved.  The digest is emitted on
                 # the next episode's first tick, so the reset phase, `save_episode` and

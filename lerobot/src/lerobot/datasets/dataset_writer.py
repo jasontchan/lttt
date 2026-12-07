@@ -42,6 +42,7 @@ from lerobot.configs import (
 
 from .compute_stats import compute_episode_stats
 from .dataset_metadata import LeRobotDatasetMetadata
+from .episode_annotations import validate_extra_episode_metadata
 from .feature_utils import (
     get_hf_features_from_features,
     validate_episode_buffer,
@@ -272,8 +273,15 @@ class DatasetWriter:
         self,
         episode_data: dict | None = None,
         parallel_encoding: bool = True,
+        extra_episode_metadata: dict | None = None,
     ) -> None:
-        """Save the current episode in self.episode_buffer to disk."""
+        """Save the current episode in self.episode_buffer to disk.
+
+        ``extra_episode_metadata`` holds user-defined scalar columns (e.g. ``{"pick_order": "RGY"}``)
+        written to this episode's row in ``meta/episodes``. They are not frame features: they
+        are never returned by ``__getitem__`` and never reach the policy.
+        """
+        validate_extra_episode_metadata(extra_episode_metadata)
         episode_buffer = episode_data if episode_data is not None else self.episode_buffer
 
         validate_episode_buffer(episode_buffer, self._meta.total_episodes, self._meta.features)
@@ -373,6 +381,9 @@ class DatasetWriter:
             else:
                 for video_key in self._meta.video_keys:
                     ep_metadata.update(self._save_episode_video(video_key, episode_index))
+
+        if extra_episode_metadata:
+            ep_metadata.update(extra_episode_metadata)
 
         # `meta.save_episode` need to be executed after encoding the videos
         self._meta.save_episode(episode_index, episode_length, episode_tasks, ep_stats, ep_metadata)
